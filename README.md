@@ -1,7 +1,8 @@
 # BTC 5-minute LSTM
 
 Downloads BTCUSDT 5-minute candles from Binance, trains an online one-step-ahead
-LSTM using each candle's **open** price, and predicts the next 5-minute open.
+LSTM using each candle's **open, high, low, close, and volume** features, and
+predicts the next 5-minute open.
 The model input is the previous 60 days (17,280 candles) by default. Each
 training prediction is compared with the following candle's actual open, then
 the model is updated before moving on by one candle.
@@ -50,8 +51,10 @@ Train on the GPU with:
 .venv/bin/python train.py --data data/BTCUSDT_5m.csv --device cuda
 ```
 
-The trainer walks forward chronologically, makes one update per candle after
-the initial two-month window, and prints status every 100 updates. Every
+The trainer walks forward chronologically, makes minibatched updates after
+the initial two-month (17,280-candle) OHLCV window, and prints status every 100
+updates. The default batch size is 1; use `--batch-size` to change it. Progress
+reports show the overall position in the dataset. Every
 reporting interval it overwrites `artifacts/btc_lstm.pkl` with the latest
 checkpoint and `artifacts/training_progress.png` with a plot of the most recent
 actual and predicted opens. If that checkpoint exists, the next run restores
@@ -60,6 +63,14 @@ checkpoints that contain only model weights are also supported; their optimizer
 starts fresh for the first resumed run. A five-year run involves roughly half
 a million sequential updates and can take a long time, especially on a GT 1030.
 Use `--max-steps 200` for a short test run.
+
+After the checkpoint has been trained on timestamped data, later runs start from
+the first candle after the checkpoint's last trained timestamp rather than
+replaying the entire CSV. Use `--fresh` data or replace the CSV with data that
+does not contain the checkpoint timestamp to start a full pass.
+The default training window is always 60 days, even when resuming an older
+checkpoint that used a shorter window. Prediction requires a checkpoint trained
+with this 60-day window.
 Training uses CUDA by default and stops with an error if CUDA is unavailable;
 the NVIDIA driver must be compatible with the installed CUDA-enabled PyTorch
 build. Pass `--device cpu` to explicitly train on the CPU.

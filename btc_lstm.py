@@ -13,17 +13,18 @@ import torch
 from torch import nn
 
 
-# 288 five-minute candles = 24 hours
 INTERVAL_SECONDS = 5 * 60
-DEFAULT_WINDOW_STEPS = 288
+# 60 days of five-minute candles
+DEFAULT_WINDOW_STEPS = 60 * 24 * 60 * 60 // INTERVAL_SECONDS
 
 DEFAULT_HIDDEN_SIZE = 64
 DEFAULT_NUM_LAYERS = 2
 DEFAULT_DROPOUT = 0.2
+CANDLE_FEATURE_COUNT = 5
 
 
 class BitcoinLSTM(nn.Module):
-    """LSTM that predicts the next open price relative to the window's base price."""
+    """LSTM that predicts the next open price from OHLCV candle features."""
 
     def __init__(
         self,
@@ -41,7 +42,7 @@ class BitcoinLSTM(nn.Module):
             raise ValueError("dropout must be between 0 and 1")
 
         self.lstm = nn.LSTM(
-            input_size=1,
+            input_size=CANDLE_FEATURE_COUNT,
             hidden_size=hidden_size,
             num_layers=num_layers,
             batch_first=True,
@@ -60,11 +61,13 @@ class BitcoinLSTM(nn.Module):
     def forward(self, sequence: torch.Tensor) -> torch.Tensor:
         if sequence.ndim != 3:
             raise ValueError(
-                "Expected input shape (batch_size, sequence_length, 1)"
+                "Expected input shape (batch_size, sequence_length, 5)"
             )
 
-        if sequence.shape[-1] != 1:
-            raise ValueError("Expected exactly one input feature: open price")
+        if sequence.shape[-1] != CANDLE_FEATURE_COUNT:
+            raise ValueError(
+                "Expected five candle features: open, high, low, close, volume"
+            )
 
         outputs, _ = self.lstm(sequence)
 
@@ -77,34 +80,42 @@ class BitcoinLSTM(nn.Module):
         return self.output(final_output)
 
 
-def load_open_prices(path: Path) -> np.ndarray:
-    """Load and validate BTC open prices from a CSV file."""
+def load_candle_features(path: Path) -> np.ndarray:
+    """Load and validate open, high, low, close, and volume candle features."""
 
-    prices: list[float] = []
+    features: list[list[float]] = []
     previous_timestamp: datetime | None = None
 
     with path.open(newline="", encoding="utf-8") as csv_file:
         reader = csv.DictReader(csv_file)
 
-        if not reader.fieldnames or "open" not in reader.fieldnames:
+        required_fields = {"open", "high", "low", "close", "volume"}
+        if not reader.fieldnames or not required_fields.issubset(reader.fieldnames):
             raise ValueError(
-                f"{path} must be a CSV containing an 'open' column"
+                f"{path} must contain open, high, low, close, and volume columns"
             )
 
         has_timestamp = "timestamp" in reader.fieldnames
 
         for row_number, row in enumerate(reader, start=2):
             try:
-                price = float(row["open"])
+                candle = [float(row[name]) for name in ("open", "high", "low", "close", "volume")]
             except (TypeError, ValueError) as error:
                 raise ValueError(
-                    f"Invalid open price on CSV row {row_number}"
+                    f"Invalid candle feature on CSV row {row_number}"
                 ) from error
 
-            if not math.isfinite(price) or price <= 0:
+            if any(not math.isfinite(value) for value in candle):
                 raise ValueError(
-                    f"Open price on CSV row {row_number} "
-                    "must be finite and positive"
+                    f"Candle features on CSV row {row_number} must be finite"
+                )
+            if any(value <= 0 for value in candle[:4]):
+                raise ValueError(
+                    f"OHLC prices on CSV row {row_number} must be positive"
+                )
+            if candle[4] < 0:
+                raise ValueError(
+                    f"Volume on CSV row {row_number} must be non-negative"
                 )
 
             if has_timestamp:
@@ -137,9 +148,48 @@ def load_open_prices(path: Path) -> np.ndarray:
 
                 previous_timestamp = timestamp
 
-            prices.append(price)
+            features.append(candle)
 
-    if not prices:
-        raise ValueError(f"No price rows found in {path}")
+    if not features:
+        raise ValueError(f"No candle rows found in {path}")
 
-    return np.asarray(prices, dtype=np.float32)
+    return np.asarray(features, dtype=np.float32)
+
+
+def normalize_candle_window(window: np.ndarray) -> tuple[np.ndarray, float]:
+    """Normalize OHLC relative to the first open and volume relative to mean volume."""
+    if window.ndim != 2 or window.shape[1] != CANDLE_FEATURE_COUNT:
+        raise ValueError(
+            "Expected candle window shape (window_steps, 5)"
+        )
+
+    base_price = float(window[0, 0])
+    normalized = np.empty_like(window, dtype=np.float32)
+    normalized[:, :4] = window[:, :4] / base_price - 1.0
+
+    volume_scale = float(np.mean(window[:, 4]))
+    if not math.isfinite(volume_scale) or volume_scale <= 0:
+        volume_scale = 1.0
+    normalized[:, 4] = window[:, 4] / volume_scale - 1.0
+    return normalized, base_price
+
+
+def normalize_candle_window_tensor(window: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize a GPU/CPU OHLCV window for one training or prediction input."""
+    if window.ndim != 2 or window.shape[1] != CANDLE_FEATURE_COUNT:
+        raise ValueError("Expected candle window shape (window_steps, 5)")
+
+    base_price = window[0, 0]
+    normalized = torch.empty_like(window)
+    normalized[:, :4] = window[:, :4] / base_price - 1.0
+
+    volume_scale = window[:, 4].mean()
+    if not torch.isfinite(volume_scale).item() or volume_scale.item() <= 0:
+        volume_scale = torch.ones((), device=window.device, dtype=window.dtype)
+    normalized[:, 4] = window[:, 4] / volume_scale - 1.0
+    return normalized, base_price
+
+
+def load_open_prices(path: Path) -> np.ndarray:
+    """Load open prices for backward-compatible callers."""
+    return load_candle_features(path)[:, 0]

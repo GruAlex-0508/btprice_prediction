@@ -10,7 +10,13 @@ from pathlib import Path
 import torch
 
 import fetch_data
-from btc_lstm import BitcoinLSTM, INTERVAL_SECONDS, load_open_prices
+from btc_lstm import (
+    BitcoinLSTM,
+    DEFAULT_WINDOW_STEPS,
+    INTERVAL_SECONDS,
+    load_candle_features,
+    normalize_candle_window,
+)
 
 HISTORY_DAYS = 60
 INTERVAL_MS = INTERVAL_SECONDS * 1000
@@ -39,6 +45,12 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=True)
     window_steps = int(checkpoint["window_steps"])
+    if window_steps != DEFAULT_WINDOW_STEPS:
+        raise ValueError(
+            f"Checkpoint uses a {window_steps:,}-candle window; "
+            f"the 60-day model requires {DEFAULT_WINDOW_STEPS:,} candles. "
+            "Run train.py to continue training with the 60-day window first."
+        )
 
     start_ms, end_ms = prediction_range(datetime.now(timezone.utc))
     print("Fetching the last 60 days of 5-minute BTCUSDT candles...")
@@ -46,10 +58,10 @@ def main() -> None:
     args.data.parent.mkdir(parents=True, exist_ok=True)
     filled_count = fetch_data.write_candles(args.data, candles)
     print(f"Saved fetched candles to {args.data} ({filled_count:,} missing intervals filled).")
-    prices = load_open_prices(args.data)
-    if len(prices) < window_steps:
+    candles = load_candle_features(args.data)
+    if len(candles) < window_steps:
         raise ValueError(
-            f"Need at least {window_steps:,} candles; found {len(prices):,}"
+            f"Need at least {window_steps:,} candles; found {len(candles):,}"
         )
 
     model = BitcoinLSTM(
@@ -60,12 +72,14 @@ def main() -> None:
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
 
-    window = torch.as_tensor(prices[-window_steps:], device=device)
-    base_price = window[0]
-    inputs = (window / base_price - 1).view(1, -1, 1)
+    window = candles[-window_steps:]
+    normalized_window, base_price = normalize_candle_window(window)
+    inputs = torch.as_tensor(normalized_window, device=device).view(
+        1, window_steps, -1
+    )
     with torch.no_grad():
         predicted_relative = model(inputs).item()
-    predicted_open = (predicted_relative + 1) * base_price.item()
+    predicted_open = (predicted_relative + 1) * base_price
     real_price = fetch_data.request_ticker_price()
     absolute_error = abs(predicted_open - real_price)
     percentage_error = absolute_error / real_price * 100

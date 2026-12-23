@@ -62,6 +62,7 @@ class PredictionTests(unittest.TestCase):
                 ),
                 patch("predict.torch.cuda.is_available", return_value=False),
                 patch("predict.torch.load", return_value=checkpoint),
+                patch("predict.DEFAULT_WINDOW_STEPS", 1),
                 patch("predict.prediction_range", return_value=(300_000, 300_000)),
                 patch("predict.fetch_data.download_candles", return_value=candles) as download,
                 patch("predict.fetch_data.request_ticker_price", return_value=120.0),
